@@ -435,6 +435,63 @@ describe('limit-bars: the account and the server reading', () => {
     expect(status.current).toContain('55%')
   })
 
+  // The meter of an account with a weekly limit that counts one model only.
+  const withModel = (percent: number, resetsAt = '2026-10-14T00:00:00Z', name = 'Fable') => ({
+    ...meter(50, 70),
+    limits: [
+      { kind: 'session', percent: 50 },
+      { kind: 'weekly_all', percent: 70 },
+      { kind: 'weekly_scoped', group: 'weekly', percent, resets_at: resetsAt, scope: { model: { display_name: name, id: null }, surface: null } },
+    ],
+  })
+
+  test('a model\'s own weekly limit gets a bar of its own, labelled with its name', LONG, async ($, on) => {
+    const { clock, seen } = world(on, LIMITS, { HOME })
+    login(seen, A)
+    seen.server.current = withModel(36)
+    await $.session.start({ cwd: '/' } as never)
+    await clock.advance(1_000)
+    // It resets with the 7-day window, so the status line does not repeat the time.
+    expect(status.current).toMatch(/· 7d ▰▰▰▰▰▰▱▱ 70% ↻Mi 14\.10\. 02:00 \(5d 14h\) · Fable ▰▰▰▱▱▱▱▱ 36%$/)
+    const ui = await $.ui.mount({ plugin: 'limit-bars', surface: 'terminal', ...BAND } as never)
+    expect(await ui.find({ type: 'Text', text: /^Fable $/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^5h    $/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /36%/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+  test('a model\'s limit with a reset of its own names it; model_scoped[] is read where limits[] names none', LONG, async ($, on) => {
+    const { clock, seen } = world(on, LIMITS, { HOME })
+    login(seen, A)
+    seen.server.current = { ...meter(50, 70), model_scoped: [{ display_name: 'Fable', utilization: 12, resets_at: '2026-10-12T00:00:00Z' }] }
+    await $.session.start({ cwd: '/' } as never)
+    await clock.advance(1_000)
+    expect(status.current).toMatch(/· Fable ▰▱▱▱▱▱▱▱ 12% ↻Mo 12\.10\. 02:00 \(3d 14h\)$/)
+  })
+
+  test('while responses come, a model\'s own limit is still read, every 10 minutes', LONG, async ($, on) => {
+    const { clock, seen } = world(on, LIMITS, { HOME })
+    login(seen, A)
+    seen.server.current = withModel(36)
+    await $.session.start({ cwd: '/' } as never)
+    await clock.advance(1_000)
+    expect(fetches(seen)).toHaveLength(1)
+    seen.server.current = withModel(38)
+    for (let m = 0; m < 9; m++) {
+      await clock.advance(60_000)
+      await respond($)
+    }
+    expect(fetches(seen)).toHaveLength(1) // 9 minutes: the responses bring the two windows
+    expect(status.current).toContain('Fable ▰▰▰▱▱▱▱▱ 36%')
+    await clock.advance(60_000)
+    await respond($)
+    await clock.advance(2_000)
+    expect(fetches(seen)).toHaveLength(2)
+    expect(status.current).toContain('Fable ▰▰▰▱▱▱▱▱ 38%')
+    // The two windows stay the responses': newer than a server reading's snapshot.
+    expect(status.current).toContain('5h ▰▰▰▱▱▱▱▱ 41%')
+  })
+
   test('a cached answer is no reading, and a failure backs off', LONG, async ($, on) => {
     const { clock, seen } = world(on, LIMITS, { HOME })
     login(seen, A)

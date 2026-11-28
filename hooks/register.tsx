@@ -12,6 +12,10 @@ const WINDOWS = [
   { kind: 'seven_day', label: '7d' },
 ] as const
 
+// A weekly limit that counts one model only (e.g. Fable): kind SCOPED + its name. Only the
+// server names it, and it gets a bar of its own below the two windows, labelled with the name.
+const SCOPED = 'seven_day_scoped:'
+
 const WEEKDAYS = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa']
 
 let timeZone = 'UTC'
@@ -94,32 +98,39 @@ function barColor(pct: number): 'success' | 'warning' | 'error' {
   return 'success'
 }
 
-type Row = { label: string; pct: number; reset: string; left: string }
+// isModel: a model's own weekly limit, which resets with the 7-day window.
+type Row = { label: string; pct: number; reset: string; left: string; isModel?: boolean }
 
 function rows(list: Limit[], at: number): Row[] {
   const out: Row[] = []
-  for (const w of WINDOWS) {
-    const l = list.find(x => x.kind === w.kind)
-    if (!l) continue
+  const add = (label: string, l: Limit, isModel: boolean) => {
     const resetMs = l.resetsAt ? Date.parse(l.resetsAt) : NaN
     const isPast = !Number.isNaN(resetMs) && resetMs <= at
     out.push({
-      label: w.label,
+      label,
       // Past its reset the window starts over; the next response brings the new figure.
       pct: isPast ? 0 : l.percentUsed,
       reset: Number.isNaN(resetMs) || isPast ? '' : fmtReset(resetMs, at),
       left: Number.isNaN(resetMs) || isPast ? '' : fmtLeft(resetMs - at),
+      ...(isModel ? { isModel } : {}),
     })
   }
+  for (const w of WINDOWS) {
+    const l = list.find(x => x.kind === w.kind)
+    if (l) add(w.label, l, false)
+  }
+  for (const l of list) if (l.kind.startsWith(SCOPED)) add(l.kind.slice(SCOPED.length), l, true)
   return out
 }
-// "5h ▰▰▰▱▱▱▱▱ 42% ↻13:00 (1h 10m) · 7d ▰▰▰▰▰▱▱▱ 63% ↻Mi 14.10. 02:00 (5d 14h)"
+// "5h ▰▰▰▱▱▱▱▱ 42% ↻13:00 (1h 10m) · 7d ▰▰▰▰▰▱▱▱ 63% ↻Mi 14.10. 02:00 (5d 14h) · Fable ▰▰▰▱▱▱▱▱ 36%"
+// A model's limit names its reset only where that is not the 7-day window's, shown before it.
 function statusText(list: Row[]): string {
+  const weekReset = list.find(r => r.label === '7d')?.reset
   return list
     .map(r => {
       const filled = Math.round((Math.min(r.pct, 100) / 100) * 8)
       const bar = '▰'.repeat(filled) + '▱'.repeat(8 - filled)
-      const reset = r.reset ? ` ↻${r.reset}${r.left ? ` (${r.left})` : ''}` : ''
+      const reset = r.reset && !(r.isModel && r.reset === weekReset) ? ` ↻${r.reset}${r.left ? ` (${r.left})` : ''}` : ''
       return `${r.label} ${bar} ${Math.round(r.pct)}%${reset}`
     })
     .join(' · ')
@@ -178,6 +189,7 @@ const USAGE_SNAPSHOT_MS = 60_000 // the engine answers get_usage from a snapshot
 const USAGE_BACKOFF_MS = 5 * 60_000 // after a failed reading, doubling each time
 const USAGE_SWITCH_RETRY_MS = 30_000 // after a failed reading for a new account, doubling each time
 const USAGE_BACKOFF_MAX_MS = 60 * 60_000
+const SCOPED_MIN_GAP_MS = 10 * 60_000 // a model's own limit, while responses keep the rest fresh
 // Set in the second claude's environment: a limit-bars loaded there stays still.
 const CHILD_MARKER = 'LIMIT_BARS_CHILD'
 
@@ -367,9 +379,28 @@ function parseUsage(stdout: string, at: number): UsageAnswer {
       const reset = parseTime(x.resets_at)
       out.push({ kind: w.kind, percentUsed: x.utilization, ...(reset !== null ? { resetsAt: new Date(reset).toISOString() } : {}) })
     }
-    return out.length > 0 ? { limits: out } : { error: 'no 5-hour or 7-day limit in the answer' }
+    return out.length > 0 ? { limits: [...out, ...scopedLimits(rl)] } : { error: 'no 5-hour or 7-day limit in the answer' }
   }
   return { error: 'no answer' }
+}
+
+// The weekly limits that count one model only, each with a percentage of its own:
+// rate_limits.limits[] names them as { kind: 'weekly_scoped', percent, resets_at, scope:
+// { model: { display_name } } }, rate_limits.model_scoped[] as { display_name, utilization,
+// resets_at } – read where limits[] names none.
+function scopedLimits(rl: Record<string, any>): Limit[] {
+  const out: Limit[] = []
+  const add = (name: unknown, percent: unknown, resetsAt: unknown) => {
+    const n = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim().slice(0, 12) : ''
+    if (!n || typeof percent !== 'number' || !Number.isFinite(percent) || out.some(l => l.kind === SCOPED + n)) return
+    const reset = parseTime(resetsAt)
+    out.push({ kind: SCOPED + n, percentUsed: percent, ...(reset !== null ? { resetsAt: new Date(reset).toISOString() } : {}) })
+  }
+  for (const l of Array.isArray(rl.limits) ? rl.limits : []) {
+    if (l?.kind === 'weekly_scoped') add(l.scope?.model?.display_name, l.percent, l.resets_at)
+  }
+  if (out.length === 0) for (const m of Array.isArray(rl.model_scoped) ? rl.model_scoped : []) add(m?.display_name, m?.utilization, m?.resets_at)
+  return out
 }
 
 // Whether the session itself runs on the API key in the environment, which the host
@@ -461,7 +492,12 @@ function newestAt(): number {
 function isReadingDue(at: number): boolean {
   if (account === null || at < backoffUntil || at - lastTryAt < USAGE_MIN_GAP_MS) return false
   if (switchPending) return true
-  return readEvery > 0 && at - newestAt() >= readEvery
+  if (readEvery <= 0) return false
+  if (at - newestAt() >= readEvery) return true
+  // A model's own limit comes with no response: where the account has one, the server is
+  // read again while responses keep the two windows fresh, only less often.
+  const r = reading && reading.account === account ? reading : null
+  return !!r && r.limits.some(l => l.kind.startsWith(SCOPED)) && at - r.at >= Math.max(readEvery, SCOPED_MIN_GAP_MS)
 }
 
 async function takeReading($: EngineInterface): Promise<void> {
@@ -607,10 +643,11 @@ export const register: Register = (on, options) => {
     }
 
     const { Box, Text } = $.ui.resolve(e)
+    const labelWidth = Math.max(...list.map(r => r.label.length))
     const resetWidth = Math.max(...list.map(r => r.reset.length))
     const leftWidth = Math.max(...list.map(r => r.left.length))
     // "5h " + bar + " 100% " + reset + " (" + left + ")"
-    const fixed = 3 + 6 + resetWidth + (leftWidth ? leftWidth + 3 : 0)
+    const fixed = labelWidth + 1 + 6 + resetWidth + (leftWidth ? leftWidth + 3 : 0)
     const barWidth = Math.max(5, e.props.bodyColumns - fixed)
 
     return (
@@ -620,7 +657,7 @@ export const register: Register = (on, options) => {
           const filled = Math.min(barWidth, Math.round((Math.min(r.pct, 100) / 100) * barWidth))
           return (
             <Box key={r.label} flexDirection="row">
-              <Text bold>{`${r.label} `}</Text>
+              <Text bold>{`${r.label.padEnd(labelWidth)} `}</Text>
               <Text color={barColor(r.pct)}>{'█'.repeat(filled)}</Text>
               <Text dimColor>{'░'.repeat(barWidth - filled)}</Text>
               <Text>{` ${`${Math.round(r.pct)}%`.padStart(4)} `}</Text>
