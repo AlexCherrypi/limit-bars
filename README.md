@@ -10,6 +10,21 @@ the time left in brackets:
 7d ███████████████████████░░░░░░░░░░░░░░  63% Mi 14.10. 02:00 (5d 14h)
 ```
 
+**A model's own weekly limit** (e.g. Fable's) gets a third bar, labelled with the
+model's name, where the account has one:
+
+```
+5h    ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░  17% 13:50           (4h 50m)
+7d    ███████████████████████████████░░░░  91% Mi 02.12. 07:00 (3d 22h)
+Fable ████████████░░░░░░░░░░░░░░░░░░░░░░░  36% Mi 02.12. 07:00 (3d 22h)
+```
+
+No response reports it – only the server names it (`rate_limits.limits[]` of kind
+`weekly_scoped`, else `model_scoped[]`). So with such an account the server is
+also read while responses come, every 10 minutes (every 15 or 30 with that
+`reading` option; never with `off`). The status line leaves out its reset where
+that is the 7-day window's.
+
 The figures come from two places, and per window the newer one counts:
 
 - **the session itself** (`session.measure`): every response reports the limits,
